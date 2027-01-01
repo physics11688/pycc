@@ -63,6 +63,7 @@ def _color_ok():
         return bool(k.GetConsoleMode(h, ctypes.byref(mode)) and k.SetConsoleMode(h, mode.value | 4))
     except Exception: return False
 COLOR = _color_ok()
+REPORT = {'items': None, 'path': None, 'quiet': False}      # エディタに渡す診断 (--json, --report)
 FILENAME = ['']          # 実行中の C ファイルの名前 (表示用)
 
 def fold(text, first, rest):
@@ -88,6 +89,9 @@ def applyfix(lines, line, fix):
 
 def show(kind, msg, lines, line, col=None, hint=None, flow=None, fix=None, end=None, vals=None):
     """間違いを、場所・理由・直し方の順に表示する"""
+    if REPORT['items'] is not None:
+        record('warning' if kind == '注意' else 'error', msg, lines, line, col, hint, flow, fix, end, vals)
+        if REPORT['quiet']: return
     flush()
     main = '33;1' if kind == '注意' else '31;1'
     single = len(lines) == 1
@@ -117,12 +121,28 @@ def show(kind, msg, lines, line, col=None, hint=None, flow=None, fix=None, end=N
     sys.stderr.write('\n'.join(r) + '\n')
     sys.stderr.flush()
 
+def record(severity, msg, lines, line, col, hint, flow, fix, end, vals):
+    """エディタ用の診断。列は 1 から数えた文字数、fix は「line 行目を code にする」か「先頭に insert を足す」"""
+    import json
+    src = lines[line - 1] if 1 <= line <= len(lines) else ''
+    if col is None: col, end = len(src) - len(src.lstrip()), len(src.rstrip())
+    col = min(col, max(0, len(src) - 1))
+    d = {'line': line, 'column': col + 1, 'length': max(1, min(end or 0, len(src)) - col), 'severity': severity, 'message': msg,
+         'unit': 'rune', 'source': 'pycc', 'advice': hint or '', 'values': vals or '', 'flow': flow or ''}
+    if isinstance(fix, str): d['fix'] = {'insert': fix}
+    elif fix and src:
+        new = applyfix(lines, line, fix)
+        if new is not None: d['fix'] = {'line': line, 'code': new}
+    REPORT['items'].append(d)
+    if REPORT['path'] and len(REPORT['items']) <= 100:
+        with open(REPORT['path'], 'w', encoding='utf-8') as f: json.dump(REPORT['items'], f, ensure_ascii=False)
+
 def showerr(e, lines):
     show('エラー', e.msg, lines, e.line, e.col, e.hint, None, e.fix, e.end)
 
 def showwarns(warns, lines):
-    for w in warns[:5]: show('注意', w[0], lines, w[1], w[2], w[3], None, w[4], w[5])
-    if len(warns) > 5: sys.stderr.write('  (注意はほかに %d 個あります)\n' % (len(warns) - 5))
+    for w in warns if REPORT['quiet'] else warns[:5]: show('注意', w[0], lines, w[1], w[2], w[3], None, w[4], w[5])
+    if len(warns) > 5 and not REPORT['quiet']: sys.stderr.write('  (注意はほかに %d 個あります)\n' % (len(warns) - 5))
 
 # ============================================================ 2. 型
 # 名前: (バイト数, 符号つきか, 変換の順位, memoryview の記号)
@@ -1009,6 +1029,7 @@ class Parser:
         return out, ty
 
     def init(s, ty, off, out):
+        if ty.k == 'array' and ty.n is None and off: s.err('要素数のない配列 [] のメンバーに初期値は書けません', None, 'メンバーの配列には int a[3]; のように要素数を書きます。')
         if ty.k == 'array':
             if ischar(ty.base) and (s.t.k == 'str' or s.isop('{') and s.peek().k == 'str' and s.peek(2).v in ('}', ',')):
                 br = s.accept('{')
@@ -1840,7 +1861,8 @@ class Gen:
         LINEMAP[fname] = (s.map, s.lines)
         exec(compile(code, fname, 'exec'), ns)
         for f in s.p.funcs:
-            MEM.fns[MEM.fnaddr(f.v)] = ns[f.v.py]
+            g = ns[f.v.py]
+            MEM.fns[MEM.fnaddr(f.v)] = (lambda *a, g=g, name=f.v.name: nn(g(*a), name)) if f.v.falls else g
         return code
 
     # ---- 関数
@@ -3005,7 +3027,7 @@ def run_source(src, args, opts, state=None):
         sys.stdout.write(code)
         return 0
     if opts.get('check'):
-        print('文法の間違いは見つかりませんでした。')
+        if not opts.get('json'): print('文法の間違いは見つかりませんでした。')
         return 0
     ret = 0
     try:
@@ -3169,15 +3191,19 @@ def main():
     for f in (sys.stdout, sys.stderr):
         try: f.reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, ValueError): pass
-    # Python 3.10 以前は再帰で OS のスタックも使うので、控えめにする
-    sys.setrecursionlimit(20000 if sys.version_info >= (3, 11) else 2500 if os.name == 'nt' else 6000)
+    sys.setrecursionlimit(20000)
     argv, opts = sys.argv[1:], {}
     while argv and argv[0].startswith('--'):
         o = argv.pop(0)[2:]
-        if o not in ('check', 'leak', 'py'):
+        if o == 'report' and argv: REPORT['items'], REPORT['path'] = [], argv.pop(0)
+        elif o == 'live': globals()['TTY'] = True       # エディタ用: 端末でなくても 1 行ごとに表示する
+        elif o == 'json':
+            REPORT['items'], REPORT['quiet'] = [], True
+            opts['check'] = opts['json'] = True
+        elif o in ('check', 'leak', 'py'): opts[o] = True
+        else:
             print(__doc__.split('ファイルの構成')[0].strip())
             return 0 if o == 'help' else 2
-        opts[o] = True
     if argv and argv[0] == '-h':
         print(__doc__.split('ファイルの構成')[0].strip())
         return 0
@@ -3204,7 +3230,12 @@ def main():
     else:
         try: src = raw.decode('utf-8-sig')
         except UnicodeDecodeError: src = raw.decode('cp932', 'replace')      # 古いメモ帳などの Shift_JIS
-    return run_source(src, argv, opts)
+    code = run_source(src, argv, opts)
+    if opts.get('json'):
+        import json
+        print(json.dumps(REPORT['items'], ensure_ascii=False))
+        return 0
+    return code
 
 def nofile(name):
     """ファイルが開けないときの説明"""
@@ -3223,6 +3254,27 @@ def nofile(name):
     elif cs: r.append('  ここにある C のファイル: ' + ', '.join(cs[:10]))
     else: r.append('  アドバイス: C のファイルがあるフォルダへ cd で移動してから実行します。例: cd Desktop')
     return '\n'.join(r) + '\n'
+
+def start():
+    """Python 3.10 以前は再帰で OS のスタックを使い切って落ちるので、大きなスタックを持つスレッドで動かす"""
+    if sys.version_info >= (3, 11): return main()
+    import ctypes, threading
+    r, done = [1], threading.Event()
+    def work():
+        try: r[0] = main()
+        except SystemExit as e: r[0] = e.code
+        finally: done.set()
+    threading.stack_size(400 << 20)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    last = 0
+    while not done.is_set():
+        try: done.wait(0.05)       # join は、古い Python では Ctrl+C を受けると使えなくなる
+        except KeyboardInterrupt:              # Ctrl+C を、動かしているスレッドに伝える (続けて 2 回なら強制終了)
+            if time.time() - last < 2: os._exit(130)
+            last = time.time()
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(t.ident), ctypes.py_object(KeyboardInterrupt))
+    return r[0]
 
 def ownwindow():
     """Windows でダブルクリックやドラッグ&ドロップから開かれた (終わると窓が消える) か"""
@@ -3246,7 +3298,7 @@ def ownwindow():
     except Exception: return False
 
 if __name__ == '__main__':
-    code = main()
+    code = start()
     flush()
     if len(sys.argv) > 1 and ownwindow():
         try: input('\n(Enter キーを押すと閉じます)')

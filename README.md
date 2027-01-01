@@ -123,6 +123,18 @@ C99 の主な機能: すべての整数型と `float` / `double`、ポインタ�
 - メモリの検査は万能ではありません。たとえば 1 つの `struct` の中で、ポインタを使って隣のメンバーにはみ出した場合は見つかりません。
 - 実行する C プログラムは、普通のプログラムと同じくファイルの読み書きや削除ができます。知らない人のコードは読んでから実行してください。
 
+## エディタから使う
+
+```
+python3 pycc.py --json a.c                  # 実行せずに検査し、結果を JSON で出す
+python3 pycc.py --live --report r.json a.c  # 実行し、エラーや注意を r.json にも書く (--live は 1 行ごとに表示)
+```
+
+JSON は `line` `column` `length` `severity` `message` `advice` `values` (止まったときの変数の値) `flow` (呼び出しの流れ) の一覧です。
+直し方があるときは `fix` が付きます。`{"line": 4, "code": "..."}` はその行の置きかえ、`{"insert": "#include <...>"}` は先頭への追加です。
+
+[書き捨て.app](https://github.com/physics11688/KakisuteApp) は、この仕組みで pycc を内蔵しています。
+
 ## しくみ
 
 字句解析 → 構文解析と型検査 → **C の関数 1 つを Python の関数 1 つに変換** → `exec` で実行、という流れです。

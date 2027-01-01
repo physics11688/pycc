@@ -58,4 +58,16 @@ for (_, f), (ok, msg) in zip(jobs, res):
         bad += 1
         print('NG', os.path.relpath(f, here), msg)
 print('%d 件中 %d 件失敗' % (len(jobs), bad))
+# エディタ用の JSON
+import json
+src = open(here + '/ng/scanfamp.c', encoding='utf-8').read()
+d = json.loads(run(pycc + ['--json', here + '/ng/scanfamp.c'])[1].decode('utf-8'))
+with tempfile.TemporaryDirectory() as tmp:
+    rep = os.path.join(tmp, 'r.json')
+    run(pycc + ['--live', '--report', rep, here + '/ng/oob.c'])
+    e = json.load(open(rep, encoding='utf-8'))
+if not (len(d) == 1 and d[0]['line'] == 4 and d[0]['fix'] == {'line': 4, 'code': '    scanf("%d", &x);'} and src.split('\n')[3][d[0]['column'] - 1:][:d[0]['length']] == 'x'
+        and e[0]['line'] == 6 and 'i = 3' in e[0]['values']):
+    bad += 1
+    print('NG json', d, e)
 sys.exit(bool(bad))

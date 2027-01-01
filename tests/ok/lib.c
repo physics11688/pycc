@@ -22,9 +22,9 @@ int main(int argc, char *argv[]) {
     char s[32]; int n = sprintf(s, "%03d-%s", 7, "x"); printf("%s %d\n", s, n); n = snprintf(s, 5, "abcdefgh"); printf("%s %d\n", s, n);
     int a, c; float f; double d; char w[10], ch; n = sscanf("12 34 5.5 6.25 word x", "%d%d%f%lf%9s %c", &a, &c, &f, &d, w, &ch); printf("%d %d %d %.2f %.2f %s %c\n", n, a, c, f, d, w, ch);
     n = sscanf("10/20", "%d/%d", &a, &c); printf("%d %d %d\n", n, a, c); n = sscanf("abc", "%d", &a); printf("%d\n", n); n = sscanf("k=v1", "%[^=]=%s", w, s); printf("%d %s %s\n", n, w, s);
-    FILE *fp = fopen("/tmp/pycc_t.txt", "w"); if (!fp) return 1; for (int i = 0; i < 3; i++) fprintf(fp, "line %d\n", i); fclose(fp);
-    fp = fopen("/tmp/pycc_t.txt", "r"); char line[80]; while (fgets(line, sizeof line, fp)) { line[strcspn(line, "\n")] = '\0'; printf("<%s>", line); } printf("%d\n", feof(fp) != 0);
-    rewind(fp); int q; while ((q = fgetc(fp)) != EOF) if (q == '\n') putchar('|'); else putchar(q); puts(""); fseek(fp, 5, SEEK_SET); fscanf(fp, "%d", &a); printf("%d %ld\n", a, ftell(fp)); fclose(fp); remove("/tmp/pycc_t.txt");
+    FILE *fp = fopen("pycc_t.txt", "w"); if (!fp) return 1; for (int i = 0; i < 3; i++) fprintf(fp, "line %d\n", i); fclose(fp);
+    fp = fopen("pycc_t.txt", "r"); char line[80]; while (fgets(line, sizeof line, fp)) { line[strcspn(line, "\n")] = '\0'; printf("<%s>", line); } printf("%d\n", feof(fp) != 0);
+    rewind(fp); int q; while ((q = fgetc(fp)) != EOF) if (q == '\n') putchar('|'); else putchar(q); puts(""); fseek(fp, 5, SEEK_SET); fscanf(fp, "%d", &a); printf("%d %ld\n", a, ftell(fp)); fclose(fp); remove("pycc_t.txt");
     printf("%d\n", fopen("/no/such", "r") == NULL); assert(1 + 1 == 2);
     while (scanf("%d", &a) == 1) printf("got %d\n", a); scanf("%s", s); puts(s); getchar(); fgets(line, 80, stdin); printf("[%s]", line); printf("%d\n", getchar());
     printf("%5.1f%%\n日本語 %s\n", 12.34, "文字"); printf("%d\n", argc);

@@ -19,13 +19,18 @@ import sys, os, re, math, struct, time, random, functools, unicodedata, copy
 
 if sys.version_info < (3, 8):
     sys.exit('Python 3.8 以上が必要です。')
+if not all(hasattr(f, 'buffer') for f in (sys.stdin, sys.stdout, sys.stderr)):
+    print('pycc は IDLE の中では動きません。Windows は「ターミナル」(PowerShell)、Mac は「ターミナル」を開いて、\n  '
+          + ('py' if os.name == 'nt' else 'python3') + ' pycc.py\nと入力してください。')
+    sys.exit(1)
+PYCMD = 'py' if os.name == 'nt' else 'python3'
 
 # ============================================================ 1. エラー表示
 class CError(Exception):
-    """実行前に見つかった間違い"""
-    def __init__(s, msg, line=0, col=None, hint=None):
+    """実行前に見つかった間違い。fix は直し方 [(行, 始まり, 終わり, 新しい文字)] か、先頭に足す行 (文字列)"""
+    def __init__(s, msg, line=0, col=None, hint=None, fix=None, end=None):
         Exception.__init__(s, msg)
-        s.msg, s.line, s.col, s.hint = msg, line, col, hint
+        s.msg, s.line, s.col, s.hint, s.fix, s.end = msg, line, col, hint, fix, end
 
 class CRun(Exception):
     """実行中に見つかった間違い"""
@@ -44,26 +49,80 @@ def color(text, code):
     return '\033[%sm%s\033[0m' % (code, text) if COLOR else text
 
 def _color_ok():
-    if os.environ.get('NO_COLOR') or not sys.stderr.isatty():
+    if os.environ.get('NO_COLOR') or not sys.stderr or not sys.stderr.isatty():
         return False
-    return os.name != 'nt' or bool(os.environ.get('WT_SESSION'))
+    if os.name != 'nt': return os.environ.get('TERM') != 'dumb'
+    try:                                       # Windows 10 以降は、頼めば色を使えるようになる
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL('kernel32')
+        k.GetStdHandle.restype = wintypes.HANDLE
+        k.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        h, mode = k.GetStdHandle(wintypes.DWORD(-12 & 0xffffffff)), wintypes.DWORD()
+        return bool(k.GetConsoleMode(h, ctypes.byref(mode)) and k.SetConsoleMode(h, mode.value | 4))
+    except Exception: return False
 COLOR = _color_ok()
+FILENAME = ['']          # 実行中の C ファイルの名前 (表示用)
 
-def show(kind, msg, lines, line, col=None, hint=None, extra=None):
+def fold(text, first, rest):
+    """端末の幅に合わせて折り返す"""
+    if not sys.stderr.isatty(): return first + text
+    import shutil
+    lim = max(40, min(100, shutil.get_terminal_size().columns)) - 2
+    r, line = [], first
+    for w in re.findall(r'[!-~]+ ?|.', text):          # 英数字の並びは途中で切らない
+        if width(line + w.rstrip()) > lim and line.strip() and w not in '、。)」':
+            r.append(line)
+            line = rest
+        line += w
+    return '\n'.join(r + [line])
+
+def applyfix(lines, line, fix):
+    """直し方 fix を当てはめた行を返す"""
+    src = lines[line - 1]
+    for ln, a, b, new in sorted(fix, reverse=True):
+        if ln != line: return None
+        src = src[:a] + new + src[b:]
+    return src if src != lines[line - 1] else None
+
+def show(kind, msg, lines, line, col=None, hint=None, flow=None, fix=None, end=None, vals=None):
+    """間違いを、場所・理由・直し方の順に表示する"""
     flush()
-    r = [color(kind, '33' if kind == '注意' else '31;1') + ': ' +
-         ('%d行目: ' % line if line else '') + msg]
-    if line and 1 <= line <= len(lines):
-        src = lines[line - 1].replace('\t', ' ')
-        r.append('%5d | %s' % (line, src))
-        if col is not None:
-            r.append('      | ' + ' ' * width(src[:col]) + color('^', '31;1'))
-    if extra:
-        r.append(extra)
-    if hint:
-        r.append(color('ヒント', '36') + ': ' + hint)
+    main = '33;1' if kind == '注意' else '31;1'
+    single = len(lines) == 1
+    place = ' '.join(x for x in (FILENAME[0], '%d行目:' % line if line and not single else '') if x)
+    r = ['' if LASTCH[0] == '\n' else '\n', fold(msg, color('[%s]' % kind, main) + ' ' + (place + ' ' if place else ''), '  ')]
+    if 1 <= line <= len(lines):
+        around = 0 if kind == '注意' else 1
+        r.append('')
+        for i in range(max(1, line - around), min(len(lines), line + around) + 1):
+            src = lines[i - 1].replace('\t', '    ')
+            if i != line:
+                if src.strip(): r.append(color('   %4d | %s' % (i, src), '2'))
+                continue
+            r.append(' %s %4s | %s' % (color('>', main), '' if single else i, src))
+            if col is not None:
+                raw = lines[i - 1]
+                mark = '^' * max(1, width(raw[col:end].rstrip()) if end and end <= len(raw) else 1)
+                r.append('        | ' + ' ' * width(raw[:col].replace('\t', '    ')) + color(mark, main))
+        r.append('')
+    if vals: r.append(fold(vals, '  ' + color('このときの値', '36') + ': ', ' ' * 4))
+    if flow: r.append(fold(flow, '  ' + color('呼び出しの流れ', '36') + ': ', ' ' * 4))
+    if hint: r.append(fold(hint, '  ' + color('アドバイス', '32;1') + ': ', ' ' * 4))
+    if isinstance(fix, str): r.append('  ' + color('1行目に足す', '32;1') + ': ' + fix)
+    elif fix and line:
+        new = applyfix(lines, line, fix)
+        if new is not None: r.append('  ' + color('直した例', '32;1') + ': ' + new.strip())
     sys.stderr.write('\n'.join(r) + '\n')
     sys.stderr.flush()
+
+def showerr(e, lines):
+    show('エラー', e.msg, lines, e.line, e.col, e.hint, None, e.fix, e.end)
+
+def showwarns(warns, lines):
+    for w in warns[:5]: show('注意', w[0], lines, w[1], w[2], w[3], None, w[4], w[5])
+    if len(warns) > 5: sys.stderr.write('  (注意はほかに %d 個あります)\n' % (len(warns) - 5))
 
 # ============================================================ 2. 型
 # 名前: (バイト数, 符号つきか, 変換の順位, memoryview の記号)
@@ -342,9 +401,10 @@ class Prep:
                 n = unicodedata.normalize('NFKC', c)
                 if c == '"': raise CError('文字列の終わりの " がありません', ln, i, '文字列は1行の中で "..." と閉じます。')
                 if c == "'": raise CError("文字の終わりの ' がありません", ln, i)
-                if c == '\u3000': raise CError('全角スペースが入っています', ln, i, '半角スペースに直してください。見えにくいので注意。')
-                if c in '“”‘’': raise CError('引用符「%s」が全角です' % c, ln, i, '半角の " や \' に直してください。')
-                if n != c and n.isascii(): raise CError('全角文字「%s」が入っています' % c, ln, i, '半角の %s に直してください。' % n)
+                if c == '\u3000': raise CError('全角スペースが入っています', ln, i, '半角スペースに直してください。見えにくいので注意。', [(ln, i, i + 1, ' ')], i + 1)
+                if c in '“”‘’': raise CError('引用符「%s」が全角です' % c, ln, i, '半角の " や \' に直してください。メモ帳やテキストエディットの自動変換が原因のこともあります。',
+                                              s.zen(text, ln), i + 1)
+                if n != c and n.isascii(): raise CError('全角文字「%s」が入っています' % c, ln, i, '半角の %s に直してください。日本語入力をオフにして打ちます。' % n, s.zen(text, ln), i + 1)
                 if c == '\\': raise CError('ここに \\ は書けません', ln, i, None)
                 if c == '@' or c == '$' or c == '`': raise CError('記号 %s は C では使えません' % c, ln, i)
                 raise CError('文字「%s」はここでは使えません' % c, ln, i,
@@ -358,6 +418,12 @@ class Prep:
                 sp = False
             i = m.end()
         return r
+
+    def zen(s, text, ln):
+        """" " の外にある全角文字を、まとめて半角にする"""
+        new = ''.join(p if p[0] in '"\'' else unicodedata.normalize('NFKC', p.translate({0x201c: '"', 0x201d: '"', 0x2018: "'", 0x2019: "'"}))
+                      for p in re.findall(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|.', text))
+        return [(ln, 0, len(text), new)]
 
     def directive(s, text, ln, conds):
         m = re.match(r'\s*#\s*(\w*)(.*)', text, re.S)
@@ -387,7 +453,8 @@ class Prep:
             if h not in MACROS:
                 near = closest(h, MACROS)
                 raise CError('<%s> というヘッダはありません' % h, ln, col,
-                             '<%s> のことですか?' % near if near else '使えるもの: ' + ' '.join(sorted(MACROS)))
+                             '<%s> のことですか?' % near if near else '使えるもの: ' + ' '.join(sorted(MACROS)),
+                             [(ln, 0, len(text), '#include <%s>' % near)] if near else None)
             s.flushbuf()
             s.headers.add(h)
             for n, v in MACROS[h].items():
@@ -399,7 +466,7 @@ class Prep:
             body = s.lex(m.group(4), ln)
             params = None if m.group(2) is None else [p.strip() for p in m.group(3).split(',') if p.strip()]
             if params is None and body and body[0].v == '=':
-                raise CError('#define に = は要りません', ln, col, '#define %s %s のように書きます。' % (m.group(1), m.group(4).strip(' =;')))
+                raise CError('#define に = は要りません', ln, col, None, [(ln, 0, len(text), '#define %s %s' % (m.group(1), m.group(4).strip(' =;')))])
             s.macros[m.group(1)] = (params, body)
         elif name == 'undef':
             s.flushbuf()
@@ -408,7 +475,7 @@ class Prep:
         elif name in ('pragma', ''): pass
         else:
             raise CError('#%s という命令はありません' % name, ln, col,
-                         'C のコメントは # ではなく // です。 例: // ' + (name + rest).strip())
+                         'C のコメントは # ではなく // です。', [(ln, col, col + 1, '//')])
 
     def ifexpr(s, rest, ln):
         rest = re.sub(r'defined\s*(?:\(\s*(\w+)\s*\)|(\w+))', lambda m: '1' if (m.group(1) or m.group(2)) in s.macros else '0', rest)
@@ -476,6 +543,8 @@ class Prep:
 
 def closest(name, names):
     import difflib
+    for n in names:                       # itn -> int のような、文字の入れ替わり
+        if n != name and sorted(n) == sorted(name): return n
     r = difflib.get_close_matches(name, list(names), 1, 0.7)
     return r[0] if r else None
 
@@ -490,6 +559,7 @@ class Sym:
     def __init__(s, kind, name, ty, glob=False):
         s.kind, s.name, s.ty, s.glob = kind, name, ty, glob
         s.py = s.val = s.off = None
+        s.fn, s.line = None, 0
         s.taken = s.defined = s.falls = s.extern = s.lib = False
 
 TYPEKW = set('void char short int long float double signed unsigned struct union enum const volatile static extern register inline typedef _Bool auto restrict __restrict _Noreturn'.split())
@@ -510,6 +580,7 @@ PYHINT = {
     'gets': 'gets は危険なので C から削除されました。fgets(s, sizeof(s), stdin) を使います。'}
 PREC = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5, '==': 6, '!=': 6, '<': 7, '>': 7, '<=': 7, '>=': 7, '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
 ASSIGN = ('=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=')
+PYFIX = {'and': '&&', 'or': '||', 'not': '!', 'elif': 'else if', 'None': 'NULL', 'True': 'true', 'False': 'false', 'is': '=='}
 COUNTER = [0]
 def uid(p):
     COUNTER[0] += 1
@@ -575,31 +646,48 @@ class Parser:
             s.p += 1
             return True
         return False
-    def err(s, msg, tok=None, hint=None):
+    def err(s, msg, tok=None, hint=None, fix=None):
         tok = tok or s.t
-        raise CError(msg, tok.line, tok.col, hint)
-    def warn(s, msg, tok, hint=None):
-        if not s.quiet: s.warns.append((msg, tok.line, tok.col, hint))
+        raise CError(msg, tok.line, tok.col, hint, fix, tok.end)
+    def warn(s, msg, tok, hint=None, fix=None):
+        if not s.quiet: s.warns.append((msg, tok.line, tok.col, hint, fix, tok.end))
+    def src(s, line): return s.lines[line - 1] if 1 <= line <= len(s.lines) else ''
+    def fx(s, tok, new):
+        """tok を new に書きかえる直し方 (マクロの中など、ソースと合わないときは None)"""
+        if s.src(tok.line)[tok.col:tok.end] == tok.v: return [(tok.line, tok.col, tok.end, new)]
+    def fxline(s, tok, pat, new):
+        """tok のある行を正規表現で書きかえる直し方"""
+        src = s.src(tok.line)
+        out, n = re.subn(pat, new, src, count=1)
+        if n: return [(tok.line, 0, len(src), out)]
 
     def expect(s, v, what=''):
         if s.accept(v): return s.toks[s.p - 1]
         t, prev = s.t, s.toks[s.p - 1] if s.p else s.t
         hint = PYHINT.get(t.v) if t.k == 'id' else None
         if t.k == 'id' and t.v in ('and', 'or', 'not', 'in', 'is', 'elif') and hint:
-            s.err('C に %s はありません' % t.v, t, hint)
+            s.err('C に %s はありません' % t.v, t, hint, s.fx(t, PYFIX[t.v]) if t.v in PYFIX else None)
         if v == ';':
-            if t.v == ':': s.err('ここに : は書けません', t, 'C ではコロンと字下げの代わりに { } で囲みます。')
+            if t.v == ':': s.err('ここに : は書けません', t, 'C ではコロンと字下げの代わりに { } で囲みます。', s.fx(t, ' {'))
             if prev.line in s.slash and t.line != prev.line:
                 hint = 'C の // は割り算ではなくコメントです。整数どうしなら / だけで Python の // のような割り算になります。'
             elif t.v == '(' and prev.k == 'id': hint = '関数の呼び出しでしたか? 型の名前の書きまちがいかもしれません。'
             elif t.v == '}' or t.line != prev.line or t.k == 'eof': hint = 'C では文の終わりに必ず ; を付けます。'
-            raise CError('; (セミコロン) がありません', prev.line, prev.end, hint)
+            fix = [(prev.line, prev.end, prev.end, ';')]
+            if prev.line in s.slash and t.line != prev.line:
+                k = s.src(prev.line).find('//', prev.end)
+                m = re.match(r'//\s*(?:\d+|[\w()]+\s*(?=;))\s*(;?)', s.src(prev.line)[k:])
+                if m: fix = [(prev.line, k, k + m.end(), m.group()[1:].rstrip(';') + ';')]
+            raise CError('; (セミコロン) がありません', prev.line, prev.end, hint, fix)
         if v == '(' and prev.v in ('if', 'while', 'for', 'switch'):
             s.err('%s のあとに ( がありません' % prev.v, t, 'C では条件を必ず ( ) で囲みます。例: %s' % (
-                'for (int i = 0; i < 10; i++)' if prev.v == 'for' else prev.v + ' (x > 0)'))
+                'for (int i = 0; i < 10; i++)' if prev.v == 'for' else prev.v + ' (x > 0)'),
+                None if prev.v == 'for' else s.fxline(t, r'\b%s\s+(.*?)\s*(:|\{|$)' % prev.v, lambda m: '%s (%s) {' % (prev.v, m.group(1))))
         names = {')': '閉じカッコ )', ']': '閉じカッコ ]', '}': '閉じカッコ }'}
         if t.line != prev.line or t.k == 'eof':
-            raise CError('%s がありません' % names.get(v, v), prev.line, prev.end, hint)
+            raise CError('%s がありません' % names.get(v, v), prev.line, prev.end, hint, [(prev.line, prev.end, prev.end, v)] if v in ')]' else None)
+        if v in ')]' and t.v in (';', '{') and t.k == 'op':
+            raise CError('%s がありません' % names[v], prev.line, prev.end, hint or '開きカッコと閉じカッコの数をそろえます。', [(prev.line, prev.end, prev.end, v)])
         s.err('%s が必要ですが「%s」があります%s' % (names.get(v, v), t.v, what), t, hint)
 
     def find(s, name):
@@ -870,6 +958,7 @@ class Parser:
                 if old and old.kind == 'var' and not s.repl and same(old.ty, ty) and (not s.isop('=') or not old.defined): sym = old
                 else:
                     sym = Sym('var', nt.v, ty, glob or st == 'static')
+                    sym.fn, sym.line = s.fn.v.py if s.fn else '_top', nt.line
                     sym.py = '%s_%s' % (nt.v, uid(''))
                     s.declare(sym, nt)
                     s.syms.append(sym)
@@ -1038,8 +1127,8 @@ class Parser:
     def body(s, kw):
         """if や while の中身"""
         if s.isop(';') and s.peek().v == '{':
-            s.warn('%s (...) のすぐあとに ; があります' % kw, s.t, 'この ; で %s の中身が空になり、次の { } は関係なく実行されます。; を消しましょう。' % kw)
-        if s.isop(':'): s.err('ここに : は書けません', None, 'C ではコロンと字下げの代わりに { } で囲みます。')
+            s.warn('%s (...) のすぐあとに ; があります' % kw, s.t, 'この ; で %s の中身が空になり、次の { } は関係なく実行されます。; を消しましょう。' % kw, s.fx(s.t, ''))
+        if s.isop(':'): s.err('ここに : は書けません', None, 'C ではコロンと字下げの代わりに { } で囲みます。最後の } も忘れずに。', s.fx(s.t, ' {'))
         if s.isdecl(): s.err('ここで変数を宣言するには { } で囲みます')
         s.blocks.append(False)
         r = s.stmt()
@@ -1051,7 +1140,7 @@ class Parser:
         t = s.t
         e = s.expr()
         if e.op == 'assign' and not e.paren:
-            s.warn('条件の中で = (代入) を使っています', t, '等しいか比べるときは == です。')
+            s.warn('条件の中で = (代入) を使っています', e.tok, '等しいか比べるときは == です。', s.fx(e.tok, '=='))
         s.expect(')')
         return s.truth(e)
 
@@ -1165,12 +1254,12 @@ class Parser:
             if s.peek().v == ':' and v not in KEYWORDS and v not in PYHINT: s.err('ラベル (goto の行き先) には対応していません', t)
             h = HTYPES.get(v)
             if h and not s.find(v) and s.peek().k == 'id' or v == 'bool' and not s.find(v):
-                s.err('型 %s を使うには #include が必要です' % v, t, '先頭に #include <%s> を書きます。' % (h[1][0] if h else 'stdbool.h'))
+                s.err('型 %s を使うには #include が必要です' % v, t, 'ファイルの先頭に足します。', '#include <%s>' % (h[1][0] if h else 'stdbool.h'))
             if s.peek().k == 'id' and not s.find(v) and v not in PYHINT and v not in KEYWORDS:
                 n = closest(v, [x for x in KEYWORDS | {k for sc in s.scopes for k, y in sc.items() if y.kind == 'typedef'} if len(x) > 2])
                 for sc in s.tags:
-                    if v in sc: s.err('%s という型はありません' % v, t, '%s %s と書きます。' % (sc[v][0], v))
-                s.err('%s という型はありません' % v, t, '%s のことですか?' % n if n else None)
+                    if v in sc: s.err('%s という型はありません' % v, t, '%s %s と書きます。' % (sc[v][0], v), s.fx(t, '%s %s' % (sc[v][0], v)))
+                s.err('%s という型はありません' % v, t, '%s のことですか?' % n if n else None, s.fx(t, n) if n else None)
         e = s.expr()
         if s.repl and s.t.k == 'eof' and not s.scopes[1:]:
             if e.op == 'call' and e.a.op == 'var' and e.a.v.lib and LIBFN[e.a.v.name][0] == 'stdio.h' and isint(e.ty): return N('expr', a=e, tok=t)
@@ -1242,7 +1331,8 @@ class Parser:
                 return s.cast(n, ty)
             if isptr(a):
                 if ty.k == 'bool': return s.cast(n, ty)
-                if ischar(a.base) and ischar(ty): s.err('%sが文字列です。char に入るのは 1 文字だけです' % what, tok, "1 文字は 'a'、文字列は char s[] = \"abc\"; と書きます。")
+                if ischar(a.base) and ischar(ty): s.err('%sが文字列です。char に入るのは 1 文字だけです' % what, tok, "1 文字は 'a'、文字列は char s[] = \"abc\"; と書きます。",
+                                                                      s.fx(tok, "'%s'" % raw.v.decode('latin-1')) if raw.op == 'str' and len(raw.v) == 1 and raw.v.isalnum() else None)
                 if ischar(a.base): s.err('文字列を %s 型に入れることはできません' % ty, tok, '文字列を数にするには atoi(s) を使います。' if isint(ty) else None)
                 s.err('%sの型が合いません: %s が必要ですが、ポインタ (%s) です' % (what, ty, a), tok, '* で中身を取り出すか、& を外しましょう。')
         elif isptr(ty):
@@ -1485,7 +1575,7 @@ class Parser:
                     p = s.rv(e)
                     if not isptr(p.ty): s.err('-> はポインタに使います', t, 'ポインタでない struct には . を使います。')
                     e = N('deref', p.ty.base, p, tok=t)
-                elif isptr(e.ty) and e.ty.base.k == 'struct': s.err('ポインタなので . は使えません', t, '%s を -> に変えます。' % t.v)
+                elif isptr(e.ty) and e.ty.base.k == 'struct': s.err('ポインタなので . は使えません', t, '%s を -> に変えます。' % t.v, s.fx(t, '->'))
                 if e.ty.k != 'struct': s.err('%s 型にメンバーはありません' % e.ty, t, PYHINT.get(m.v) or ('C にはメソッドがありません。関数を使います。' if s.isop('(') else None))
                 if e.ty.sd.members is None: s.err('%s の中身が定義されていません' % e.ty, t)
                 r = e.ty.sd.find(m.v)
@@ -1540,7 +1630,17 @@ class Parser:
         text, i = fmt.v.decode('latin-1'), 0
         fix = lambda ty: {'int': '%d', 'uint': '%u', 'long': '%ld', 'ulong': '%zu', 'llong': '%lld', 'ullong': '%llu', 'char': '%c', 'float': '%f',
                           'double': '%lf' if scan else '%f', 'short': '%hd' if scan else '%d'}.get(ty.k, '%s' if isptr(ty) and ischar(ty.base) else '%p' if isptr(ty) else '%d')
+        nth = -1
+        def spfix(ty):
+            """nth 番目の % を、型 ty に合うものに書きかえる直し方"""
+            t = fmt.tok
+            ms = list(FMT.finditer(t.v))
+            if nth >= len(ms): return None
+            x = ms[nth]
+            new = '%' + (x.group(1) or '') + (x.group(2) or '') + (x.group(3) or '' if isflt(ty) else '') + fix(ty)[1:]
+            return s.fx(t, t.v[:x.start()] + new + t.v[x.end():])
         for m in FMT.finditer(text):
+            nth += 1
             fl, w, pr, ln, c, st = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
             spec = m.group()
             if c == '%': continue
@@ -1553,7 +1653,8 @@ class Parser:
             tok = a.tok or fmt.tok
             ty = s.rv(a).ty
             if scan:
-                if not isptr(ty): s.err('%s に渡す変数に & がありません' % name, tok, '%s は変数の「場所」が必要です。例: scanf("%%d", &x);' % name)
+                if not isptr(ty): s.err('%s に渡す変数に & がありません' % name, tok, '%s は、入れる場所を受け取ります。変数の前に & を付けましょう。' % name,
+                                          s.fx(tok, '&' + tok.v) if a.op in ('var', 'cast') and tok.k == 'id' else None)
                 b = ty.base
                 if b.k == 'array' and ischar(b.base) and (c == 's' or st): continue
                 size = {'hh': 1, 'h': 2, 'l': 8, 'll': 8, 'z': 8, 'j': 8, 't': 8}.get(ln, 4)
@@ -1561,17 +1662,17 @@ class Parser:
                 elif c in 'diuxXo': ok = isint(b) and sz(b) == size
                 elif c in 'fFeEgG': ok = b.k == ('double' if ln in ('l', 'L') else 'float')
                 else: ok = ischar(b)
-                if not ok: s.err('書式 %s と変数の型 %s が合いません' % (spec, b), tok, '%s なら %s です。' % (b, fix(b)))
+                if not ok: s.err('書式 %s と変数の型 %s が合いません' % (spec, b), tok, '%s なら %s です。' % (b, fix(b)), spfix(b))
                 continue
             if c in 'diuxXoc':
-                if isflt(ty): s.err('%s は整数用ですが、%s 型の値です' % (spec, ty), tok, '小数は %f です。')
-                if isptr(ty): s.err('%s は整数用ですが、%s です' % (spec, '文字列' if ischar(ty.base) else 'ポインタ (%s)' % ty), tok, '文字列は %s です。' if ischar(ty.base) else '中身を表示するなら * を付けます。')
+                if isflt(ty): s.err('%s は整数用ですが、%s 型の値です' % (spec, ty), tok, '小数は %f です。', spfix(ty))
+                if isptr(ty): s.err('%s は整数用ですが、%s です' % (spec, '文字列' if ischar(ty.base) else 'ポインタ (%s)' % ty), tok, '文字列は %s です。' if ischar(ty.base) else '中身を表示するなら * を付けます。', spfix(ty) if ischar(ty.base) else None)
                 big = ln in ('l', 'll', 'z', 'j', 't')
-                if c != 'c' and big != (sz(ty) == 8): s.warn('%s と %s 型の大きさが違います' % (spec, ty), tok, '%s を使います。' % fix(ty))
+                if c != 'c' and big != (sz(ty) == 8): s.warn('%s と %s 型の大きさが違います' % (spec, ty), tok, '%s を使います。' % fix(ty), spfix(ty))
             elif c in 'fFeEgGaA':
-                if not isflt(ty): s.err('%s は小数用ですが、%s 型の値です' % (spec, ty), tok, '%s を使うか、(double)x と変換します。' % fix(ty))
+                if not isflt(ty): s.err('%s は小数用ですが、%s 型の値です' % (spec, ty), tok, '%s を使うか、(double)x と変換します。' % fix(ty), spfix(ty))
             elif c == 's' and not (isptr(ty) and (ischar(ty.base) or ty.base.k == 'void')):
-                s.err('%s は文字列用ですが、%s 型の値です' % (spec, ty), tok, '%s を使います。' % fix(ty))
+                s.err('%s は文字列用ですが、%s 型の値です' % (spec, ty), tok, '%s を使います。' % fix(ty), spfix(ty))
             elif c == 'p' and not isptr(ty): s.err('%%p はポインタ用ですが、%s 型の値です' % ty, tok, '場所を表示するなら & を付けます。')
         if i < len(args): s.warn('書式の % より値のほうが多く、余った値は無視されます', args[i].tok or fmt.tok, 'f"..." や print と違い、%d などを書いた場所に値が入ります。')
 
@@ -1588,7 +1689,7 @@ class Parser:
             b = unescape(t.v[1:-1], t)
             if len(b) != 1:
                 if not b: s.err("'' の中が空です", t)
-                s.err("' ' の中に書けるのは半角 1 文字だけです", t, '文字列は " " で囲みます。Python と違い、C では \' と " は別のものです。' if t.v.isascii() else '全角文字は 1 文字でも 3 バイトあるので、" " の文字列にします。')
+                s.err("' ' の中に書けるのは半角 1 文字だけです", t, '文字列は " " で囲みます。Python と違い、C では \' と " は別のものです。' if t.v.isascii() else '全角文字は 1 文字でも 3 バイトあるので、" " の文字列にします。', s.fx(t, '"%s"' % t.v[1:-1].replace('"', '\\"').replace("\\'", "'")))
             return num(wrapc(b[0], 'char'), INT, t)
         if t.v == '(' and t.k == 'op':
             e = s.expr()
@@ -1654,22 +1755,30 @@ class Parser:
         if t.v in LIBFN:
             h, src = LIBFN[t.v]
             if h not in s.headers and t.v not in s.later:
-                s.err('%s を使うには #include <%s> が必要です' % (t.v, h), t, 'ファイルの先頭に #include <%s> と書きます。' % h)
+                s.err('%s を使うには #include <%s> が必要です' % (t.v, h), t, '#include は「この部品を使います」という宣言です (Python の import に近いもの)。', '#include <%s>' % h)
             if h in s.headers:
                 sym = libsym(t.v)
                 s.scopes[0][t.v] = sym
                 return N('var', sym.ty, v=sym, tok=t)
         if t.v in KEYWORDS: s.err('ここに %s は書けません' % t.v, t, '式の中で型名を書くのは (int)x や sizeof(int) のときだけです。' if t.v in TYPEKW else None)
         for h, ms in MACROS.items():
-            if t.v in ms: s.err('%s を使うには #include <%s> が必要です' % (t.v, h), t)
-        if t.v in PYHINT: s.err('C に %s はありません' % t.v if t.v != 'gets' else 'gets は使えません', t, PYHINT[t.v])
+            if t.v in ms: s.err('%s を使うには #include <%s> が必要です' % (t.v, h), t, None, '#include <%s>' % h)
+        if t.v in PYHINT: s.err('C に %s はありません' % t.v if t.v != 'gets' else 'gets は使えません', t, PYHINT[t.v],
+                                     s.fx(t, PYFIX[t.v]) if t.v in PYFIX else s.fxline(t, r'\bprint\(\s*"((?:\\.|[^"\\])*)"\s*\)', lambda m: 'printf("%s\\n")' % m.group(1)) if t.v == 'print' else None)
         if call and t.v in s.later: s.err('関数 %s は、この行より後ろで定義されています' % t.v, t, 'C は上から順に読みます。%s を先に書くか、先頭に宣言 (プロトタイプ) だけ書きます。' % t.v)
         if s.t.k == 'str' and t.v in 'fFrRbB': s.err('C に %s"..." はありません' % t.v, t, 'printf("x = %d\\n", x); のように書きます。')
         names = [n for sc in s.scopes for n, y in sc.items()] + [n for n, (h, _) in LIBFN.items() if h in s.headers]
         near = closest(t.v, names)
-        if near: s.err('%s は宣言されていません' % t.v, t, '%s のことですか?' % near)
+        if near: s.err('%s は宣言されていません' % t.v, t, '%s のことですか?' % near, s.fx(t, near))
         if call: s.err('関数 %s は見つかりません' % t.v, t)
-        s.err('変数 %s は宣言されていません' % t.v, t, 'C では、使う前に型を付けて宣言します。例: int %s = 0;' % t.v if s.t.v == '=' else '宣言した { } の外では使えません。')
+        s.err('変数 %s は宣言されていません' % t.v, t, 'C では、使う前に型を付けて宣言します。例: int %s = 0;' % t.v if s.t.v == '=' else '宣言した { } の外では使えません。', s.fxdecl(t) if s.t.v == '=' else None)
+
+    def fxdecl(s, t):
+        """x = 5; に型を付ける直し方"""
+        v = s.peek()
+        if v.k == 'str': return s.fx(t, 'char %s[]' % t.v)
+        if v.k in ('num', 'chr') and s.peek(2).v == ';':
+            return s.fx(t, '%s %s' % ('char' if v.k == 'chr' else 'double' if re.search(r'^[^xX]*[.eE]', v.v) else 'int', t.v))
 
 def libsym(name, cache={}):
     if name not in cache:
@@ -1687,6 +1796,7 @@ FMT = re.compile(r'%([-+ #0]*)(\d+|\*)?(\.(?:\d+|\*)?)?(hh|h|ll|l|z|j|t|L)?(?:([
 # ============================================================ 5. Python コードの生成
 # C の関数 1 つを Python の関数 1 つに変換し、exec で実行する。
 # & で場所を取られないただの変数は Python の変数に、それ以外は「メモリ」(6 章) に置く。
+DBG = {}          # (生成コードのファイル名, 関数) -> 変数 (止まったときに値を見せるため)
 LINEMAP = {}      # 生成コードのファイル名 -> (行の対応表, C のソースの行)
 PYNAMES = {}      # Python の変数名 -> C の変数名
 TMPLS = []
@@ -1724,6 +1834,9 @@ class Gen:
         if s.p.result: s.func(N('func', T('func', VOID, params=[]), b=N('block', v=[N('result', a=s.p.result, tok=s.p.result.tok)], a=False), a=[]), '_res')
         code = '\n'.join(s.out) + '\n'
         fname = '<c:%d>' % len(LINEMAP)
+        for f in s.p.funcs: DBG[fname, f.v.py] = f.a[:]
+        for sym in s.p.syms: DBG.setdefault((fname, sym.fn), []).append(sym)
+        DBG[fname, ''] = s.p.scopes[0]
         LINEMAP[fname] = (s.map, s.lines)
         exec(compile(code, fname, 'exec'), ns)
         for f in s.p.funcs:
@@ -1769,6 +1882,9 @@ class Gen:
         s.emit(1, 'try:', f.tok)
         s.out += body
         s.map += bmap
+        s.emit(1, 'except ERRS as _e:', f.tok)
+        s.emit(2, 'snap(_e)', f.tok)
+        s.emit(2, 'raise', f.tok)
         s.emit(1, 'finally: leave(fp)', f.tok)
 
     # ---- 文
@@ -2202,7 +2318,7 @@ class Mem:
         s.freed.add(p)
     def near(s, i):
         for a, (n, ln) in s.blocks.items():
-            if a <= i < a + n + 32: return '%d行目で確保した %d バイトの、%d バイト先です。malloc の大きさは足りていますか? (例: malloc(n * sizeof(int)))' % (ln, n, i - a)
+            if a <= i < a + n + 32: return '%d行目で確保した %d バイトの領域から、はみ出しています。malloc の大きさは足りていますか? (例: malloc(n * sizeof(int)))' % (ln, n)
 MEM = Mem()
 _accessors()
 
@@ -2288,6 +2404,7 @@ def vaarg(ap, kind):
 # ============================================================ 7. 標準ライブラリ
 # ---- 出力と入力
 OUT = []
+LASTCH = ['\n']         # 最後に画面へ出した文字
 TTY = sys.stdout.isatty()
 def out(text):
     """text は 1 文字 = 1 バイトの文字列"""
@@ -2296,6 +2413,7 @@ def out(text):
 def flush():
     if not OUT: return
     data = ''.join(OUT).encode('latin-1')
+    LASTCH[0] = '\n' if data[-1:] in (b'\n', b'') else '.'
     OUT.clear()
     try:
         sys.stdout.buffer.write(data)
@@ -2306,12 +2424,14 @@ def flush():
 class Stream:
     def __init__(s, f, mode='r', std=False):
         s.f, s.mode, s.buf, s.p, s.eof, s.std = f, mode, b'', 0, False, std
+        s.text, s.cut = std, 0       # text: 行末の \r\n を \n として読む, cut: そのとき減ったバイト数
     def getc(s):
         if s.p >= len(s.buf):
             if s.mode == 'w': raise CRun('書き込み用に開いたファイルからは読めません', 'fopen の "w" を "r" にします。')
             if s.std: flush()
             s.buf, s.p = s.f.readline(), 0
-            if s.std: s.buf = s.buf.replace(b'\r\n', b'\n')
+            s.cut = 0
+            if s.text and s.buf[-2:] == b'\r\n': s.buf, s.cut = s.buf[:-2] + b'\n', 1
             if not s.buf:
                 s.eof = True
                 return -1
@@ -2323,7 +2443,7 @@ class Stream:
         if s.p and s.buf[s.p - 1] == c: s.p -= 1
         else: s.buf, s.p = bytes([c]) + s.buf[s.p:], 0
     def sync(s):
-        if s.p < len(s.buf): s.f.seek(s.p - len(s.buf), 1)
+        if s.p < len(s.buf): s.f.seek(s.p - len(s.buf) - s.cut, 1)
         s.buf, s.p = b'', 0
     def write(s, text):
         if s.mode == 'r': raise CRun('読み込み用に開いたファイルには書けません', 'fopen の "r" を "w" (上書き) か "a" (追記) にします。')
@@ -2484,6 +2604,7 @@ def c_fopen(name, mode):
     except OSError: return 0
     k = max(FILES) + 1 if len(FILES) > 3 else 16
     FILES[k] = Stream(f, '+' if '+' in m else 'r' if m[0] == 'r' else 'w')
+    FILES[k].text = os.name == 'nt' and 'b' not in m      # Windows のテキストファイル
     return k
 def c_fclose(p):
     f = file(p)
@@ -2505,7 +2626,7 @@ def c_fseek(p, off, wh):
 def c_rewind(p): c_fseek(p, 0, 0)
 def c_ftell(p):
     f = file(p)
-    return f.f.tell() - (len(f.buf) - f.p)
+    return f.f.tell() - (len(f.buf) - f.p + f.cut if f.p < len(f.buf) else 0)
 def c_fread(d, size, n, p):
     f, b = file(p), bytearray()
     while len(b) < size * n:
@@ -2779,6 +2900,44 @@ def c_usleep(n):
 NAN, INF = math.nan, math.inf
 
 # ============================================================ 8. 実行と対話モード
+def values(f, ln):
+    """止まった行に出てくる変数の、そのときの値"""
+    fn = f.f_code.co_filename
+    lines = LINEMAP[fn][1]
+    if not 1 <= ln <= len(lines): return None
+    src = re.sub(COMMENT, ' ', re.sub(r'"(?:\\.|[^"\\])*"', ' ', lines[ln - 1]))
+    loc, r = f.f_locals, []
+    syms = DBG.get((fn, f.f_code.co_name), [])
+    for name in dict.fromkeys(re.findall(r'(?<![\w.>])[A-Za-z_]\w*', src)):
+        got = None
+        for y in syms:                      # 同じ名前なら、内側 (後ろ) で宣言されたものを優先する
+            if y.name != name or y.line > ln or y.ty.vla: continue
+            if y.inmem and y.off is not None and (y.glob or 'fp' in loc): got = peek(y.off + (0 if y.glob else loc['fp']), y.ty, 0)
+            elif not y.inmem and y.py in (globals() if y.glob else loc) and y.ty.k != 'valist': got = display((globals() if y.glob else loc)[y.py], y.ty)
+        if got is None:
+            y = DBG[fn, ''].get(name)
+            if not y or y.kind != 'var' or y.ty.vla: continue
+            if y.inmem and y.off is not None: got = peek(y.off, y.ty, 0)
+            elif y.py in globals(): got = display(globals()[y.py], y.ty)
+            else: continue
+        r.append('%s = %s' % (name, got if len(got) < 70 else got[:66] + ' ...'))
+    return ', '.join(r[:8])
+
+def lastframe(e):
+    tb, last = e.__traceback__, None
+    while tb:
+        if tb.tb_frame.f_code.co_filename in LINEMAP: last = tb
+        tb = tb.tb_next
+    return last
+
+def snap(e):
+    """関数が終わってローカル変数が消える前に、値を控えておく"""
+    tb = lastframe(e)
+    if tb and tb.tb_frame is sys._getframe(1): e.vals = snapvals(tb)
+def snapvals(tb):
+    try: return values(tb.tb_frame, LINEMAP[tb.tb_frame.f_code.co_filename][0][tb.tb_lineno - 1])
+    except (RecursionError, KeyError, CRun): return None
+
 def where(e):
     """Python の例外から、C の行と関数の呼び出しの流れを求める"""
     r, tb = [], e.__traceback__
@@ -2807,8 +2966,10 @@ def report(e):
     if sum(1 for f in fr if f[0]) > 1:
         names = ['%s (%d行目)' % f[:2] for f in fr if f[0]]
         if len(names) > 6: names = names[:3] + ['… 途中 %d 回 …' % (len(names) - 5)] + names[-2:]
-        extra = '呼び出しの流れ: ' + ' → '.join(names)
-    show('中断' if isinstance(e, KeyboardInterrupt) else '実行時エラー', msg, fr[-1][2] if fr else [], fr[-1][1] if fr else 0, None, hint, extra)
+        extra = ' → '.join(names)
+    tb = lastframe(e)
+    vals = getattr(e, 'vals', None) or (snapvals(tb) if tb else None)
+    show('中断' if isinstance(e, KeyboardInterrupt) else '実行時エラー', msg, fr[-1][2] if fr else [], fr[-1][1] if fr else 0, None, hint, extra, None, None, vals)
 
 ERRS = (CRun, ArithmeticError, RecursionError, NameError, MemoryError, KeyboardInterrupt)
 
@@ -2819,7 +2980,7 @@ def load(src, state, ns, repl=False):
     p = Parser(pp.out, pp.lines, scopes, tags, headers, pp.slash, repl)
     try: p.program()
     finally:
-        for msg, ln, col, hint in p.warns: show('注意', msg, pp.lines, ln, col, hint)
+        showwarns(p.warns, pp.lines)
     return p, pp.lines
 
 def run_source(src, args, opts, state=None):
@@ -2833,7 +2994,7 @@ def run_source(src, args, opts, state=None):
             raise CError('main 関数がありません', 0, None, '%s は main の書きまちがいですか?' % near if near else 'C のプログラムは int main(void) { ... } から始まります。')
         code = Gen(p, lines).generate(ns)
     except CError as e:
-        show('エラー', e.msg, lines, e.line, e.col, e.hint)
+        showerr(e, lines)
         return 1
     except RecursionError:
         show('エラー', '式やカッコの入れ子が深すぎます', lines, 0)
@@ -2910,7 +3071,7 @@ HELP = '''C の文や式を入力すると、すぐに実行します。#include
   &x                   変数の場所を見る
   for (int i = 0; i < 3; i++) printf("%d\\n", i);
   int sq(int n) {      { } が閉じるまで続きを入力できる
-:vars  変数の一覧   :load a.c  ファイルを読み込む   :reset  最初から   :quit  終了 (Ctrl+D でも可)'''
+:vars  変数の一覧   :load a.c  ファイルを読み込む   :reset  最初から   :quit  終了'''
 
 def newstate():
     macros = {}
@@ -2972,9 +3133,10 @@ def repl():
             continue
         if cmd[0] == ':load' and len(cmd) == 2:
             try: src = open(cmd[1], encoding='utf-8-sig').read()
-            except (OSError, UnicodeDecodeError) as e:
-                print('読み込めません: %s' % e)
+            except OSError:
+                print(nofile(cmd[1]), end='')
                 continue
+            except UnicodeDecodeError: src = open(cmd[1], encoding='cp932', errors='replace').read()
         elif cmd[0][0] == ':':
             print('そのような命令はありません。:help を見てください。')
             continue
@@ -2985,7 +3147,7 @@ def repl():
             p, lines = load(src, state, ns, True)
             Gen(p, lines).generate(ns)
         except CError as e:
-            show('エラー', e.msg, lines, e.line, e.col, e.hint)
+            showerr(e, lines)
             del state[2][1:], state[3][1:]
             for d, o in zip((state[0], state[2][0], state[3][0]), save):
                 d.clear()
@@ -3007,7 +3169,8 @@ def main():
     for f in (sys.stdout, sys.stderr):
         try: f.reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, ValueError): pass
-    sys.setrecursionlimit(20000 if sys.version_info >= (3, 11) else 2500)
+    # Python 3.10 以前は再帰で OS のスタックも使うので、控えめにする
+    sys.setrecursionlimit(20000 if sys.version_info >= (3, 11) else 2500 if os.name == 'nt' else 6000)
     argv, opts = sys.argv[1:], {}
     while argv and argv[0].startswith('--'):
         o = argv.pop(0)[2:]
@@ -3022,18 +3185,70 @@ def main():
     if argv[0] == '-c':
         if len(argv) < 2: sys.exit('-c のあとに C の文を書きます。')
         src = argv[1]
+        if src[:1] == "'":
+            sys.stderr.write('コマンドプロンプトでは \' \' で囲めません。%s pycc.py だけを入力して、対話モードで試すのが簡単です。\n' % PYCMD)
+            return 2
         state = None if re.search(r'\bmain\s*\(', src) else newstate()     # main がなければ #include を省略できる
         return run_source(src, ['-c'] + argv[2:], opts, state)
     try:
         with open(argv[0], 'rb') as f: raw = f.read()
-    except OSError as e:
-        sys.stderr.write('ファイル %s を開けません。名前とフォルダを確かめてください。\n' % argv[0])
+    except OSError:
+        sys.stderr.write(nofile(argv[0]))
         return 2
-    try: src = raw.decode('utf-8-sig')
-    except UnicodeDecodeError: src = raw.decode('cp932', 'replace')
+    FILENAME[0] = os.path.basename(argv[0])
+    if raw[:5] == b'{\\rtf':
+        sys.stderr.write('%s は C のプログラムではなく、書式つきの文書 (RTF) です。\n'
+                         '  アドバイス: テキストエディットのメニューで「フォーマット」→「標準テキストにする」を選んでから保存し直します。\n' % argv[0])
+        return 2
+    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'): src = raw.decode('utf-16', 'replace')
+    else:
+        try: src = raw.decode('utf-8-sig')
+        except UnicodeDecodeError: src = raw.decode('cp932', 'replace')      # 古いメモ帳などの Shift_JIS
     return run_source(src, argv, opts)
+
+def nofile(name):
+    """ファイルが開けないときの説明"""
+    d, base = os.path.split(name)
+    if os.path.isdir(name): return '%s はフォルダです。C のファイルを指定してください。\n' % name
+    r = ['ファイル %s が見つかりません。' % name, '  今いるフォルダ: ' + os.getcwd()]
+    try: fs = [f for f in sorted(os.listdir(d or '.')) if not f.startswith('.')]
+    except OSError: return '\n'.join(r + ['  アドバイス: フォルダ %s がありません。' % d]) + '\n'
+    cs = [f for f in fs if f.lower().endswith('.c')]
+    near = next((f for f in (base + '.txt', base + '.c', base + '.rtf', os.path.splitext(base)[0] + '.c') if f in fs), None) or closest(base, cs)
+    if near and near.endswith('.txt'):
+        r.append('  アドバイス: %s があります。名前の最後の .txt を消してください。%s' % (near, 'エクスプローラーの「表示」で「ファイル名拡張子」を出すと直せます。' if os.name == 'nt' else ''))
+    elif near:
+        p = os.path.join(d, near)
+        r.append('  アドバイス: もしかして: %s pycc.py %s' % (PYCMD, '"%s"' % p if ' ' in p else p))
+    elif cs: r.append('  ここにある C のファイル: ' + ', '.join(cs[:10]))
+    else: r.append('  アドバイス: C のファイルがあるフォルダへ cd で移動してから実行します。例: cd Desktop')
+    return '\n'.join(r) + '\n'
+
+def ownwindow():
+    """Windows でダブルクリックやドラッグ&ドロップから開かれた (終わると窓が消える) か"""
+    if os.name != 'nt' or not sys.stdin.isatty(): return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL('kernel32')
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        ids = (wintypes.DWORD * 64)()
+        for pid in ids[:k.GetConsoleProcessList(ids, 64)]:
+            h = k.OpenProcess(0x1000, False, pid)
+            if not h: return False
+            name, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+            ok = k.QueryFullProcessImageNameW(h, 0, name, ctypes.byref(n))
+            k.CloseHandle(h)
+            if not ok or not os.path.basename(name.value).lower().startswith('py'): return False
+        return True
+    except Exception: return False
 
 if __name__ == '__main__':
     code = main()
     flush()
+    if len(sys.argv) > 1 and ownwindow():
+        try: input('\n(Enter キーを押すと閉じます)')
+        except (EOFError, KeyboardInterrupt): pass
     sys.exit(code)

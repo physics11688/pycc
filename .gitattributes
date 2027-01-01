@@ -1,0 +1,4 @@
+*.out -text
+*.in -text
+*.c text eol=lf
+*.py text eol=lf

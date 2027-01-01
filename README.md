@@ -3,14 +3,35 @@
 **Python のように、すぐ動かせる C 言語**です。Python の基本を終えた中高生が、次に C を学ぶための教育用インタプリタです。
 
 ```
-python3 pycc.py hello.c
+py pycc.py hello.c          (Windows)
+python3 pycc.py hello.c     (Mac)
 ```
 
 - **準備がいらない** — 必要なのは Python 3.8 以上と `pycc.py` だけ。gcc も追加ライブラリも不要です。
 - **日本語のメッセージ** — どこが、なぜだめで、Python とどう違うのかを説明します。
 - **黙って壊れない** — 本物の C では変な値が出たり急に落ちたりする間違いを、その行で止めて知らせます。
 
-(Windows では `python3` の代わりに `python` または `py` と入力します)
+## はじめかた
+
+### Windows
+
+1. [python.org](https://www.python.org/downloads/) から Python を入れます (すでに入っていれば不要)。
+2. 好きなフォルダ (例: デスクトップの `c` フォルダ) に `pycc.py` を置き、同じ場所に `hello.c` を作ります。
+   メモ帳では「ファイルの種類」を**すべてのファイル**にして保存します。そうしないと `hello.c.txt` になります。
+3. エクスプローラーでそのフォルダを開き、上のアドレス欄に `powershell` と打って Enter を押します。
+4. `py pycc.py hello.c` と入力します。
+
+`hello.c` を `pycc.py` のアイコンの上にドラッグ&ドロップして実行することもできます。
+
+### Mac
+
+1. 「ターミナル」を開き、`python3 --version` と入力します。数字が出れば準備完了です。
+   インストールを求められたら、画面の案内に従うか、[python.org](https://www.python.org/downloads/) から入れます。
+2. フォルダに `pycc.py` と `hello.c` を置きます。テキストエディットを使うときは、先に「フォーマット」→「標準テキストにする」を選びます。
+3. ターミナルで `cd ` (最後に空白) と打ち、そのフォルダをウィンドウへドラッグして Enter を押します。
+4. `python3 pycc.py hello.c` と入力します。
+
+以下の説明は `python3` で書きます。Windows では `py` に読みかえてください。
 
 ## 使い方
 
@@ -18,7 +39,7 @@ python3 pycc.py hello.c
 |---|---|
 | `python3 pycc.py a.c` | ファイルを実行する |
 | `python3 pycc.py` | 対話モード。1 行ずつ試せる (`:help` で説明) |
-| `python3 pycc.py -c 'printf("%d\n", 7/2);'` | 短いコードをその場で実行する |
+| `python3 pycc.py -c 'printf("%d\n", 7/2);'` | 短いコードをその場で実行する (Windows では対話モードが便利) |
 | `python3 pycc.py --check a.c` | 実行せずに間違いだけ調べる |
 | `python3 pycc.py --leak a.c` | 実行後、`free` し忘れたメモリを報告する |
 | `python3 pycc.py --py a.c` | 内部で作られた Python コードを見る |
@@ -32,10 +53,39 @@ C> 7 / 2.0
 => 3.5  (double)
 C> int a[3] = {1, 2, 3};
 C> a[3]
-実行時エラー: 1行目: 配列 a の範囲外です (番号 3、使えるのは 0〜2)
+[実行時エラー] 配列 a の範囲外です (番号 3、使えるのは 0〜2)
 ```
 
 `main` のないファイルは、Python のように上から順に実行します (pycc だけの機能です。本物の C では `main` が必要です)。
+
+## エラーの見方
+
+```
+[エラー] hello.c 3行目: scanf に渡す変数に & がありません      ← どこで、何が
+
+      2 |     int x;
+ >    3 |     scanf("%d", x);
+        |                 ^                                     ← 間違いの場所
+      4 |     return 0;
+
+  アドバイス: scanf は、入れる場所を受け取ります。変数の前に & を付けましょう。
+  直した例: scanf("%d", &x);
+```
+
+実行中に止まったときは、その瞬間の変数の値も出ます。
+
+```
+[実行時エラー] sum.c 6行目: 配列 a の範囲外です (番号 3、使えるのは 0〜2)
+
+      5 |     for (int i = 0; i <= 3; i++)
+ >    6 |         s += a[i];
+
+  このときの値: s = 6, a = {1, 2, 3}, i = 3
+  アドバイス: 要素数が 3 なら、最後の番号は 2 です。for の条件が <= になっていませんか?
+```
+
+- `[エラー]` は直すまで実行できません。`[注意]` は実行できますが、間違いの可能性が高いところです。
+- 「直した例」は、決まった直し方があるときだけ出ます。その行だけの例なので、自分のやりたいことに合うか考えて使いましょう。
 
 ## 見つけてくれる間違い
 
@@ -82,6 +132,9 @@ C99 の主な機能: すべての整数型と `float` / `double`、ポインタ�
 ## テスト
 
 ```
-python3 tests/run.py          # gcc があれば出力を比較。エラーメッセージの確認も行う
-python3 tests/fuzz.py 1 300   # ランダムな式 300 個ほどを gcc と比較
+python3 tests/run.py          # 正解の出力との比較と、エラーメッセージ・直した例の確認
+python3 tests/run.py --update # 正解 (tests/out) を gcc で作り直す。Linux 用
+python3 tests/fuzz.py 1 300   # ランダムな式 300 個ほどを gcc と比較。Linux 用
 ```
+
+GitHub に push すると、Windows・macOS・Linux で `tests/run.py` が自動で動きます (`.github/workflows/test.yml`)。

@@ -87,6 +87,26 @@ def applyfix(lines, line, fix):
         src = src[:a] + new + src[b:]
     return src if src != lines[line - 1] else None
 
+GLOSSARY = (            # 説明に出てきた言葉の意味。長い言葉を先に調べる
+    ('プロトタイプ', '関数の名前・引数・戻り値だけを先に書いた行。例: int add(int a, int b);'),
+    ('ローカル変数', '関数の { } の中で作った変数'), ('グローバル変数', '関数の外で作った、どこからでも使える変数'),
+    ('オーバーフロー', '数が大きすぎて、型に入りきらなくなること'),
+    ('ポインタ', '変数の「場所」(アドレス) を入れておく変数。*p で、その場所にある値を使う'),
+    ('宣言', '「この名前を、この型で使います」と書くこと。例: int x;'),
+    ('要素数', '配列に入る値の個数'), ('引数', '関数の ( ) に書いて渡す値'), ('戻り値', '関数が return で返す値'),
+    ('初期値', '変数を作るときに、最初に入れる値'), ('メンバー', 'struct の中に並べた変数'),
+    ('書式', 'printf や scanf の最初の "..." の部分'), ('定数', '10 や 3.14 のように、変わらない値'),
+    ('ヘッダ', '#include で読みこむ、部品の一覧'), ('アドレス', '変数がメモリのどこにあるかを表す番号'),
+    ('予約語', 'int や for のように、C が使い道を決めている言葉'))
+
+def wordhelp(text):
+    """説明に出てきた言葉のうち、先に出てくる 2 つまでの意味"""
+    found = []
+    for w, d in GLOSSARY:
+        if w in text: found.append((text.index(w), w, d))
+        text = text.replace(w, '\0' * len(w))
+    return [(w, d) for _, w, d in sorted(found)[:2]]
+
 def show(kind, msg, lines, line, col=None, hint=None, flow=None, fix=None, end=None, vals=None):
     """間違いを、場所・理由・直し方の順に表示する"""
     if REPORT['items'] is not None:
@@ -118,6 +138,7 @@ def show(kind, msg, lines, line, col=None, hint=None, flow=None, fix=None, end=N
     elif fix and line:
         new = applyfix(lines, line, fix)
         if new is not None: r.append('  ' + color('直した例', '32;1') + ': ' + new.strip())
+    for w, d in wordhelp(msg + '\n' + (hint or '')): r.append(fold(d, '  ' + color('ことば', '35') + ': ' + w + ' … ', ' ' * 4))
     sys.stderr.write('\n'.join(r) + '\n')
     sys.stderr.flush()
 
@@ -128,7 +149,8 @@ def record(severity, msg, lines, line, col, hint, flow, fix, end, vals):
     if col is None: col, end = len(src) - len(src.lstrip()), len(src.rstrip())
     col = min(col, max(0, len(src) - 1))
     d = {'line': line, 'column': col + 1, 'length': max(1, min(end or 0, len(src)) - col), 'severity': severity, 'message': msg,
-         'unit': 'rune', 'source': 'pycc', 'advice': hint or '', 'values': vals or '', 'flow': flow or ''}
+         'unit': 'rune', 'source': 'pycc', 'advice': hint or '', 'values': vals or '', 'flow': flow or '',
+         'words': [{'word': w, 'meaning': d} for w, d in wordhelp(msg + '\n' + (hint or ''))]}
     if isinstance(fix, str): d['fix'] = {'insert': fix}
     elif fix and src:
         new = applyfix(lines, line, fix)
@@ -3264,7 +3286,7 @@ def start():
         try: r[0] = main()
         except SystemExit as e: r[0] = e.code
         finally: done.set()
-    threading.stack_size(400 << 20)
+    threading.stack_size(255 << 20)          # Windows では 256 MB 未満しか指定できない
     t = threading.Thread(target=work, daemon=True)
     t.start()
     last = 0

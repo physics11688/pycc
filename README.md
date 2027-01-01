@@ -130,7 +130,7 @@ python3 pycc.py --json a.c                  # 実行せずに検査し、結果�
 python3 pycc.py --live --report r.json a.c  # 実行し、エラーや注意を r.json にも書く (--live は 1 行ごとに表示)
 ```
 
-JSON は `line` `column` `length` `severity` `message` `advice` `values` (止まったときの変数の値) `flow` (呼び出しの流れ) の一覧です。
+JSON は `line` `column` `length` `severity` `message` `advice` `values` (止まったときの変数の値) `flow` (呼び出しの流れ) `words` (言葉の意味) の一覧です。
 直し方があるときは `fix` が付きます。`{"line": 4, "code": "..."}` はその行の置きかえ、`{"insert": "#include <...>"}` は先頭への追加です。
 
 [書き捨て.app](https://github.com/physics11688/KakisuteApp) は、この仕組みで pycc を内蔵しています。

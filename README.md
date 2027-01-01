@@ -128,10 +128,14 @@ C99 の主な機能: すべての整数型と `float` / `double`、ポインタ�
 ```
 python3 pycc.py --json a.c                  # 実行せずに検査し、結果を JSON で出す
 python3 pycc.py --live --report r.json a.c  # 実行し、エラーや注意を r.json にも書く (--live は 1 行ごとに表示)
+python3 pycc.py --trace t.jsonl a.c         # 実行し、1 行ごとの変数の値を t.jsonl に書く
 ```
 
 JSON は `line` `column` `length` `severity` `message` `advice` `values` (止まったときの変数の値) `flow` (呼び出しの流れ) `words` (言葉の意味) の一覧です。
 直し方があるときは `fix` が付きます。`{"line": 4, "code": "..."}` はその行の置きかえ、`{"insert": "#include <...>"}` は先頭への追加です。
+
+`--trace` は 1 行に 1 つの JSON を書きます。`kind` は `start` `line` `call` (関数に入った) `return` `end` `error` `exit` `limit` (多すぎるので記録をやめた)、
+`line` は実行した行、`next` は次の行、`frames` は `[関数名, [[変数, 値, 型], ...]]` の一覧 (関数名が空ならグローバル変数)、`out` はその間の表示です。2000 回分まで記録します。
 
 [書き捨て.app](https://github.com/physics11688/KakisuteApp) は、この仕組みで pycc を内蔵しています。
 

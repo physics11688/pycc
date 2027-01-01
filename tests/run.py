@@ -70,4 +70,36 @@ if not (len(d) == 1 and d[0]['line'] == 4 and d[0]['fix'] == {'line': 4, 'code':
         and e[0]['line'] == 6 and 'i = 3' in e[0]['values']):
     bad += 1
     print('NG json', d, e)
+# 1 行ごとの変数の記録
+with tempfile.TemporaryDirectory() as tmp:
+    c, rec = os.path.join(tmp, 'a.c'), os.path.join(tmp, 't.jsonl')
+    open(c, 'w', encoding='utf-8').write("""#include <stdio.h>
+#include <stdlib.h>
+int add(int a, int b) {
+    int s = a + b;
+    return s;
+}
+int main(void) {
+    int a[2] = {1, 2}, n;
+    int *p = &a[1];
+    for (int i = 0; i < 2; i++) {
+        a[i] = add(a[i], 10);
+    }
+    n = *p;
+    int *h = malloc(2 * sizeof(int));
+    h[0] = n; h[1] = 7;
+    printf("終わり %d\\n", n);
+    return 0;
+}
+""")
+    code, out, err = run(pycc + ['--trace', rec, c])
+    t = [json.loads(x) for x in open(rec, encoding='utf-8')]
+def val(d, name): return {x[0]: x[1] for f in d['frames'] for x in f[1]}.get(name)
+ends = [d for d in t if d['kind'] == 'return']
+if not (out == '終わり 12\n'.encode() and t[0]['kind'] == 'start' and t[1]['line'] == 8 and val(t[1], 'a') == '{1, 2}' and val(t[1], 'n') == '(未初期化)'
+        and val(t[2], 'p') == '→ a[1]' and [d['value'] for d in ends] == ['11', '12'] and val(ends[0], 's') == '11' and len(ends[0]['frames']) == 2
+        and t[-1]['kind'] == 'end' and val(t[-1], 'a') == '{11, 12}' and val(t[-1], 'h') == '→ {12, 7}' and val(t[-1], 'i') is None
+        and any(d.get('out') == '終わり 12\n' and d['line'] == 16 for d in t)):
+    bad += 1
+    print('NG trace', err, *t, sep='\n')
 sys.exit(bool(bad))
